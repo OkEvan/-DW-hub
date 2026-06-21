@@ -1,0 +1,505 @@
+--[[
+    DW Hub - Dandy's World ESP + Auto Skillcheck (Matcha LuaVM)
+    cook45 & clack | F2 = Toggle Menu | Drag title bar to move
+]]
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
+
+-- Feature states
+local ESP_ON = true
+local SC_ON = true
+local MENU_ON = true
+local RATE = 0.016
+local SC_COOLDOWN = 0.3
+local lastSCPress = 0
+
+-- Menu dimensions
+local MW = 340
+local SIDEBAR_W = 0  -- no sidebar for now, clean single panel
+local TAB_H = 32
+local ROW_H = 48
+local menuX = 100
+local menuY = 100
+
+-- Colors
+local C_BG = Color3.fromRGB(12, 8, 20)
+local C_TAB_BG = Color3.fromRGB(20, 14, 32)
+local C_ROW_HOVER = Color3.fromRGB(35, 25, 55)
+local C_ACCENT = Color3.fromRGB(140, 80, 255)
+local C_TOGGLE_ON = Color3.fromRGB(160, 90, 255)
+local C_TOGGLE_OFF = Color3.fromRGB(50, 40, 65)
+local C_KNOB = Color3.fromRGB(255, 255, 255)
+local C_WHITE = Color3.fromRGB(235, 230, 245)
+local C_SUB = Color3.fromRGB(110, 100, 140)
+local C_SECTION = Color3.fromRGB(190, 175, 220)
+local C_DIM = Color3.fromRGB(75, 65, 100)
+local C_CLOSE = Color3.fromRGB(255, 70, 100)
+-- ESP colors
+local C_RED = Color3.fromRGB(255, 50, 50)
+local C_GREEN = Color3.fromRGB(50, 255, 50)
+local C_YELLOW = Color3.fromRGB(255, 200, 50)
+local C_GRAY = Color3.fromRGB(180, 180, 180)
+
+-- VK
+local VK_F2 = 0x71
+local VK_SPACE = 0x20
+
+-- State
+local genPool = {}
+local menu = {}
+local f2Down = false
+local dragging = false
+local dragOX, dragOY = 0, 0
+local wasM1 = false
+local clickLock = false
+
+-----------------------------------------------
+-- HELPERS
+-----------------------------------------------
+local function clamp(v,a,b) if v<a then return a end if v>b then return b end return v end
+local function dist3d(a,b)
+    local dx,dy,dz = a.X-b.X, a.Y-b.Y, a.Z-b.Z
+    return math.sqrt(dx*dx+dy*dy+dz*dz)
+end
+local function hit(mx,my,x,y,w,h) return mx>=x and mx<=x+w and my>=y and my<=y+h end
+
+local function getPlayerPos()
+    local c = LocalPlayer.Character
+    if not c then return nil end
+    local h = c:FindFirstChild("HumanoidRootPart")
+    return h and h.Position or nil
+end
+
+local function getGensFolder()
+    local cr = Workspace:FindFirstChild("CurrentRoom")
+    if not cr then return nil end
+    local kids = cr:GetChildren()
+    for i=1,#kids do
+        local g = kids[i]:FindFirstChild("Generators")
+        if g then return g end
+    end
+    return nil
+end
+
+local function genColor(gen)
+    local s = gen:FindFirstChild("Stats")
+    if not s then return C_RED end
+    local d = s:FindFirstChild("Completed")
+    if d and d.Value == true then return C_GREEN end
+    local c = s:FindFirstChild("CurrentAmount")
+    if c and c.Value > 0 then return C_YELLOW end
+    return C_RED
+end
+
+local function genProgress(gen)
+    local s = gen:FindFirstChild("Stats")
+    if not s then return "?" end
+    local d = s:FindFirstChild("Completed")
+    if d and d.Value == true then return "DONE" end
+    local c = s:FindFirstChild("CurrentAmount")
+    local r = s:FindFirstChild("RequiredAmount")
+    if c and r then return tostring(math.floor(c.Value)).."/"..tostring(math.floor(r.Value)) end
+    return "?"
+end
+
+-----------------------------------------------
+-- AUTO SKILLCHECK
+-----------------------------------------------
+local function getSkillCheckFrame()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local sg = pg:FindFirstChild("ScreenGui")
+    if not sg then return nil end
+    local mn = sg:FindFirstChild("Menu")
+    if not mn then return nil end
+    return mn:FindFirstChild("SkillCheckFrame")
+end
+
+local function doAutoSkillCheck()
+    if not SC_ON then return end
+    local now = os.clock()
+    if now - lastSCPress < SC_COOLDOWN then return end
+    local scf = getSkillCheckFrame()
+    if not scf then return end
+    local marker = scf:FindFirstChild("Marker")
+    local gold = scf:FindFirstChild("GoldArea")
+    if not marker or not gold then return end
+    local mPos = marker.AbsolutePosition
+    local mSize = marker.AbsoluteSize
+    local gPos = gold.AbsolutePosition
+    local gSize = gold.AbsoluteSize
+    local cx = mPos.X + mSize.X/2
+    if cx >= gPos.X and cx <= gPos.X + gSize.X then
+        keypress(VK_SPACE)
+        wait(0.05)
+        keyrelease(VK_SPACE)
+        lastSCPress = now
+    end
+end
+
+-----------------------------------------------
+-- GENERATOR ESP
+-----------------------------------------------
+local function makeGenDraw()
+    local d = {}
+    d.box = Drawing.new("Square")
+    d.box.Filled=false d.box.Visible=false d.box.Transparency=1 d.box.ZIndex=10
+    d.fill = Drawing.new("Square")
+    d.fill.Filled=true d.fill.Visible=false d.fill.Transparency=0.15 d.fill.ZIndex=9
+    d.name = Drawing.new("Text")
+    d.name.Outline=true d.name.Center=true d.name.Font=Drawing.Fonts.SystemBold
+    d.name.Size=16 d.name.Visible=false d.name.ZIndex=11
+    d.dist = Drawing.new("Text")
+    d.dist.Color=C_GRAY d.dist.Outline=true d.dist.Center=true
+    d.dist.Font=Drawing.Fonts.System d.dist.Size=13 d.dist.Visible=false d.dist.ZIndex=11
+    return d
+end
+
+local function hideGen(d)
+    d.box.Visible=false d.fill.Visible=false d.name.Visible=false d.dist.Visible=false
+end
+
+local function updateESP()
+    local pp = getPlayerPos()
+    if not pp then for i=1,#genPool do hideGen(genPool[i]) end return 0 end
+    local folder = getGensFolder()
+    if not folder then for i=1,#genPool do hideGen(genPool[i]) end return 0 end
+    local gens = folder:GetChildren()
+    local gc = #gens
+    while #genPool < gc do genPool[#genPool+1] = makeGenDraw() end
+    for i=gc+1,#genPool do hideGen(genPool[i]) end
+    for i=1,gc do
+        local gen = gens[i]
+        local d = genPool[i]
+        local anc = gen:FindFirstChild("GuiAttachPoint")
+        if not anc then anc = gen:FindFirstChildWhichIsA("BasePart") end
+        if anc and ESP_ON then
+            local sp, vis = WorldToScreen(anc.Position)
+            if vis then
+                local col = genColor(gen)
+                local prog = genProgress(gen)
+                local di = math.floor(dist3d(pp, anc.Position))
+                local bs = clamp(2000/(di+1),20,80)
+                d.box.Position=Vector2.new(sp.X-bs/2,sp.Y-bs/2)
+                d.box.Size=Vector2.new(bs,bs) d.box.Color=col d.box.Visible=true
+                d.fill.Position=Vector2.new(sp.X-bs/2,sp.Y-bs/2)
+                d.fill.Size=Vector2.new(bs,bs) d.fill.Color=col d.fill.Visible=true
+                d.name.Position=Vector2.new(sp.X,sp.Y-bs/2-18)
+                d.name.Text="GEN ["..prog.."]" d.name.Color=col d.name.Visible=true
+                d.dist.Position=Vector2.new(sp.X,sp.Y+bs/2+4)
+                d.dist.Text="["..tostring(di).."m]" d.dist.Visible=true
+            else hideGen(d) end
+        else hideGen(d) end
+    end
+    return gc
+end
+
+-----------------------------------------------
+-- HUB-STYLE MENU (Drawing API)
+-----------------------------------------------
+local function createMenu()
+    -- Title bar
+    menu.tabBg = Drawing.new("Square")
+    menu.tabBg.Filled=true menu.tabBg.Transparency=1 menu.tabBg.ZIndex=100 menu.tabBg.Visible=true
+    menu.tabBg.Color = C_TAB_BG
+
+    menu.topLine = Drawing.new("Line")
+    menu.topLine.Color=C_ACCENT menu.topLine.Thickness=2 menu.topLine.Transparency=1
+    menu.topLine.ZIndex=104 menu.topLine.Visible=true
+
+    menu.titleTxt = Drawing.new("Text")
+    menu.titleTxt.Text="DW Hub" menu.titleTxt.Color=C_WHITE menu.titleTxt.Outline=true
+    menu.titleTxt.Center=false menu.titleTxt.Font=Drawing.Fonts.SystemBold
+    menu.titleTxt.Size=15 menu.titleTxt.ZIndex=102 menu.titleTxt.Visible=true
+
+    menu.byTxt = Drawing.new("Text")
+    menu.byTxt.Text="by Evan" menu.byTxt.Color=C_DIM menu.byTxt.Outline=true
+    menu.byTxt.Center=false menu.byTxt.Font=Drawing.Fonts.System
+    menu.byTxt.Size=11 menu.byTxt.ZIndex=102 menu.byTxt.Visible=true
+
+    menu.closeTxt = Drawing.new("Text")
+    menu.closeTxt.Text="X" menu.closeTxt.Color=C_DIM menu.closeTxt.Outline=true
+    menu.closeTxt.Center=true menu.closeTxt.Font=Drawing.Fonts.SystemBold
+    menu.closeTxt.Size=14 menu.closeTxt.ZIndex=103 menu.closeTxt.Visible=true
+
+    menu.minTxt = Drawing.new("Text")
+    menu.minTxt.Text="-" menu.minTxt.Color=C_DIM menu.minTxt.Outline=true
+    menu.minTxt.Center=true menu.minTxt.Font=Drawing.Fonts.SystemBold
+    menu.minTxt.Size=14 menu.minTxt.ZIndex=103 menu.minTxt.Visible=true
+
+    -- Body
+    menu.bodyBg = Drawing.new("Square")
+    menu.bodyBg.Color=C_BG menu.bodyBg.Filled=true menu.bodyBg.Transparency=1
+    menu.bodyBg.ZIndex=99 menu.bodyBg.Visible=true
+
+    menu.bodyBorder = Drawing.new("Square")
+    menu.bodyBorder.Color=Color3.fromRGB(45,30,70) menu.bodyBorder.Filled=false
+    menu.bodyBorder.Transparency=0.6 menu.bodyBorder.ZIndex=101 menu.bodyBorder.Visible=true
+
+    -- Section: ESP
+    menu.sec1 = Drawing.new("Text")
+    menu.sec1.Text="ESP" menu.sec1.Color=C_SECTION menu.sec1.Outline=true
+    menu.sec1.Center=false menu.sec1.Font=Drawing.Fonts.SystemBold
+    menu.sec1.Size=14 menu.sec1.ZIndex=102 menu.sec1.Visible=true
+
+    menu.sec1Line = Drawing.new("Line")
+    menu.sec1Line.Color=Color3.fromRGB(45,30,70) menu.sec1Line.Thickness=1
+    menu.sec1Line.Transparency=0.5 menu.sec1Line.ZIndex=102 menu.sec1Line.Visible=true
+
+    -- Toggle 1: Gen ESP
+    menu.t1Bg = Drawing.new("Square")
+    menu.t1Bg.Color=C_BG menu.t1Bg.Filled=true menu.t1Bg.Transparency=0
+    menu.t1Bg.ZIndex=100 menu.t1Bg.Visible=true
+
+    menu.t1Label = Drawing.new("Text")
+    menu.t1Label.Text="Generator ESP" menu.t1Label.Color=C_WHITE menu.t1Label.Outline=true
+    menu.t1Label.Center=false menu.t1Label.Font=Drawing.Fonts.System
+    menu.t1Label.Size=14 menu.t1Label.ZIndex=102 menu.t1Label.Visible=true
+
+    menu.t1Sub = Drawing.new("Text")
+    menu.t1Sub.Text="Show generators through walls" menu.t1Sub.Color=C_SUB
+    menu.t1Sub.Outline=true menu.t1Sub.Center=false menu.t1Sub.Font=Drawing.Fonts.System
+    menu.t1Sub.Size=10 menu.t1Sub.ZIndex=102 menu.t1Sub.Visible=true
+
+    -- Toggle switch 1 (track + knob)
+    menu.t1Track = Drawing.new("Square")
+    menu.t1Track.Filled=true menu.t1Track.Transparency=1 menu.t1Track.ZIndex=102
+    menu.t1Track.Visible=true
+
+    menu.t1Knob = Drawing.new("Circle")
+    menu.t1Knob.Color=C_KNOB menu.t1Knob.Filled=true menu.t1Knob.Transparency=1
+    menu.t1Knob.NumSides=16 menu.t1Knob.Radius=7 menu.t1Knob.ZIndex=103 menu.t1Knob.Visible=true
+
+    -- Section: Automation
+    menu.sec2 = Drawing.new("Text")
+    menu.sec2.Text="Automation" menu.sec2.Color=C_SECTION menu.sec2.Outline=true
+    menu.sec2.Center=false menu.sec2.Font=Drawing.Fonts.SystemBold
+    menu.sec2.Size=14 menu.sec2.ZIndex=102 menu.sec2.Visible=true
+
+    menu.sec2Line = Drawing.new("Line")
+    menu.sec2Line.Color=Color3.fromRGB(45,30,70) menu.sec2Line.Thickness=1
+    menu.sec2Line.Transparency=0.5 menu.sec2Line.ZIndex=102 menu.sec2Line.Visible=true
+
+    -- Toggle 2: Auto SC
+    menu.t2Bg = Drawing.new("Square")
+    menu.t2Bg.Color=C_BG menu.t2Bg.Filled=true menu.t2Bg.Transparency=0
+    menu.t2Bg.ZIndex=100 menu.t2Bg.Visible=true
+
+    menu.t2Label = Drawing.new("Text")
+    menu.t2Label.Text="Auto Skillcheck" menu.t2Label.Color=C_WHITE menu.t2Label.Outline=true
+    menu.t2Label.Center=false menu.t2Label.Font=Drawing.Fonts.System
+    menu.t2Label.Size=14 menu.t2Label.ZIndex=102 menu.t2Label.Visible=true
+
+    menu.t2Sub = Drawing.new("Text")
+    menu.t2Sub.Text="Gold zone hits only" menu.t2Sub.Color=C_SUB
+    menu.t2Sub.Outline=true menu.t2Sub.Center=false menu.t2Sub.Font=Drawing.Fonts.System
+    menu.t2Sub.Size=10 menu.t2Sub.ZIndex=102 menu.t2Sub.Visible=true
+
+    menu.t2Track = Drawing.new("Square")
+    menu.t2Track.Filled=true menu.t2Track.Transparency=1 menu.t2Track.ZIndex=102
+    menu.t2Track.Visible=true
+
+    menu.t2Knob = Drawing.new("Circle")
+    menu.t2Knob.Color=C_KNOB menu.t2Knob.Filled=true menu.t2Knob.Transparency=1
+    menu.t2Knob.NumSides=16 menu.t2Knob.Radius=7 menu.t2Knob.ZIndex=103 menu.t2Knob.Visible=true
+
+    -- Footer separator + info
+    menu.footSep = Drawing.new("Line")
+    menu.footSep.Color=Color3.fromRGB(45,30,70) menu.footSep.Thickness=1
+    menu.footSep.Transparency=0.5 menu.footSep.ZIndex=102 menu.footSep.Visible=true
+
+    menu.footInfo = Drawing.new("Text")
+    menu.footInfo.Text="Generators: 0" menu.footInfo.Color=C_SUB menu.footInfo.Outline=true
+    menu.footInfo.Center=false menu.footInfo.Font=Drawing.Fonts.System
+    menu.footInfo.Size=11 menu.footInfo.ZIndex=102 menu.footInfo.Visible=true
+
+    menu.footLegend = Drawing.new("Text")
+    menu.footLegend.Text="F2 = Toggle Menu" menu.footLegend.Color=C_DIM
+    menu.footLegend.Outline=true menu.footLegend.Center=false
+    menu.footLegend.Font=Drawing.Fonts.System menu.footLegend.Size=10
+    menu.footLegend.ZIndex=102 menu.footLegend.Visible=true
+end
+
+local function layoutMenu()
+    local x, y = menuX, menuY
+    local TRACK_W, TRACK_H = 36, 16
+
+    -- Title bar
+    menu.tabBg.Position=Vector2.new(x,y) menu.tabBg.Size=Vector2.new(MW,TAB_H)
+    menu.topLine.From=Vector2.new(x,y) menu.topLine.To=Vector2.new(x+MW,y)
+    menu.titleTxt.Position=Vector2.new(x+12,y+8)
+    menu.byTxt.Position=Vector2.new(x+72,y+11)
+    menu.closeTxt.Position=Vector2.new(x+MW-16,y+9)
+    menu.minTxt.Position=Vector2.new(x+MW-40,y+9)
+
+    -- Body
+    local by = y+TAB_H
+    local bodyH = 220
+    menu.bodyBg.Position=Vector2.new(x,by) menu.bodyBg.Size=Vector2.new(MW,bodyH)
+    menu.bodyBorder.Position=Vector2.new(x,y) menu.bodyBorder.Size=Vector2.new(MW,TAB_H+bodyH)
+
+    -- Section 1: ESP (y offset from body top)
+    local sy = by+10
+    menu.sec1.Position=Vector2.new(x+14,sy)
+    menu.sec1Line.From=Vector2.new(x+40,sy+9) menu.sec1Line.To=Vector2.new(x+MW-14,sy+9)
+
+    -- Toggle 1 row
+    local r1y = sy+22
+    menu.t1Bg.Position=Vector2.new(x+4,r1y) menu.t1Bg.Size=Vector2.new(MW-8,ROW_H)
+    menu.t1Label.Position=Vector2.new(x+14,r1y+6)
+    menu.t1Sub.Position=Vector2.new(x+14,r1y+24)
+    -- toggle switch right side
+    local tw1x = x+MW-14-TRACK_W
+    local tw1y = r1y+16
+    menu.t1Track.Position=Vector2.new(tw1x,tw1y-TRACK_H/2)
+    menu.t1Track.Size=Vector2.new(TRACK_W,TRACK_H)
+    -- knob position set in updateMenuVisuals
+
+    -- Section 2: Automation
+    local s2y = r1y+ROW_H+12
+    menu.sec2.Position=Vector2.new(x+14,s2y)
+    menu.sec2Line.From=Vector2.new(x+90,s2y+9) menu.sec2Line.To=Vector2.new(x+MW-14,s2y+9)
+
+    -- Toggle 2 row
+    local r2y = s2y+22
+    menu.t2Bg.Position=Vector2.new(x+4,r2y) menu.t2Bg.Size=Vector2.new(MW-8,ROW_H)
+    menu.t2Label.Position=Vector2.new(x+14,r2y+6)
+    menu.t2Sub.Position=Vector2.new(x+14,r2y+24)
+    local tw2x = x+MW-14-TRACK_W
+    local tw2y = r2y+16
+    menu.t2Track.Position=Vector2.new(tw2x,tw2y-TRACK_H/2)
+    menu.t2Track.Size=Vector2.new(TRACK_W,TRACK_H)
+
+    -- Footer
+    local fy = r2y+ROW_H+12
+    menu.footSep.From=Vector2.new(x+14,fy) menu.footSep.To=Vector2.new(x+MW-14,fy)
+    menu.footInfo.Position=Vector2.new(x+14,fy+8)
+    menu.footLegend.Position=Vector2.new(x+MW-110,fy+8)
+end
+
+local allMenuKeys = {
+    "tabBg","topLine","titleTxt","byTxt","closeTxt","minTxt",
+    "bodyBg","bodyBorder",
+    "sec1","sec1Line","t1Bg","t1Label","t1Sub","t1Track","t1Knob",
+    "sec2","sec2Line","t2Bg","t2Label","t2Sub","t2Track","t2Knob",
+    "footSep","footInfo","footLegend"
+}
+
+local function setMenuVis(v)
+    for _,k in ipairs(allMenuKeys) do
+        if menu[k] then menu[k].Visible = v end
+    end
+end
+
+local function updateMenuVisuals(mx, my, gc)
+    local TRACK_W, TRACK_H = 36, 16
+    local by = menuY+TAB_H
+    local r1y = by+10+22
+    local r2y = r1y+ROW_H+12+22
+
+    -- Toggle 1 switch
+    local tw1x = menuX+MW-14-TRACK_W
+    local tw1y = r1y+16
+    menu.t1Track.Color = ESP_ON and C_TOGGLE_ON or C_TOGGLE_OFF
+    local k1x = ESP_ON and (tw1x+TRACK_W-9) or (tw1x+9)
+    menu.t1Knob.Position = Vector2.new(k1x, tw1y)
+
+    -- Toggle 2 switch
+    local tw2x = menuX+MW-14-TRACK_W
+    local tw2y = r2y+16
+    menu.t2Track.Color = SC_ON and C_TOGGLE_ON or C_TOGGLE_OFF
+    local k2x = SC_ON and (tw2x+TRACK_W-9) or (tw2x+9)
+    menu.t2Knob.Position = Vector2.new(k2x, tw2y)
+
+    -- Row hover effects
+    if hit(mx,my,menuX+4,r1y,MW-8,ROW_H) then
+        menu.t1Bg.Color=C_ROW_HOVER menu.t1Bg.Transparency=0.8
+    else
+        menu.t1Bg.Transparency=0
+    end
+    if hit(mx,my,menuX+4,r2y,MW-8,ROW_H) then
+        menu.t2Bg.Color=C_ROW_HOVER menu.t2Bg.Transparency=0.8
+    else
+        menu.t2Bg.Transparency=0
+    end
+
+    -- Close/Min hover
+    menu.closeTxt.Color = hit(mx,my,menuX+MW-28,menuY,28,TAB_H) and C_CLOSE or C_DIM
+    menu.minTxt.Color = hit(mx,my,menuX+MW-52,menuY,24,TAB_H) and C_WHITE or C_DIM
+
+    -- Footer
+    menu.footInfo.Text = "Generators: "..tostring(gc)
+end
+
+-----------------------------------------------
+-- MOUSE HANDLING
+-----------------------------------------------
+local function handleMouse()
+    local mx, my = Mouse.X, Mouse.Y
+    local m1 = ismouse1pressed()
+
+    if m1 and not wasM1 and MENU_ON then
+        local by = menuY+TAB_H
+        local r1y = by+10+22
+        local r2y = r1y+ROW_H+12+22
+
+        -- Close button
+        if hit(mx,my,menuX+MW-28,menuY,28,TAB_H) then
+            MENU_ON = false
+            setMenuVis(false)
+            clickLock = true
+        -- Title bar drag
+        elseif hit(mx,my,menuX,menuY,MW-52,TAB_H) then
+            dragging=true dragOX=mx-menuX dragOY=my-menuY clickLock=true
+        -- Toggle 1 click
+        elseif hit(mx,my,menuX+4,r1y,MW-8,ROW_H) then
+            ESP_ON = not ESP_ON
+            if not ESP_ON then for i=1,#genPool do hideGen(genPool[i]) end end
+            clickLock=true
+        -- Toggle 2 click
+        elseif hit(mx,my,menuX+4,r2y,MW-8,ROW_H) then
+            SC_ON = not SC_ON
+            clickLock=true
+        end
+    end
+
+    if m1 and dragging then
+        menuX=mx-dragOX menuY=my-dragOY
+        layoutMenu()
+    end
+
+    if not m1 then dragging=false clickLock=false end
+    wasM1 = m1
+    return mx, my
+end
+
+-----------------------------------------------
+-- MAIN
+-----------------------------------------------
+spawn(function()
+    createMenu()
+    layoutMenu()
+    print("[DW Hub] Loaded | F2=Menu | Click toggles | Drag title bar")
+
+    while true do
+        -- F2 toggle
+        if iskeypressed(VK_F2) then
+            if not f2Down then f2Down=true MENU_ON=not MENU_ON setMenuVis(MENU_ON) end
+        else f2Down=false end
+
+        doAutoSkillCheck()
+
+        local gc = 0
+        if ESP_ON then gc = updateESP() end
+
+        if MENU_ON then
+            local mx,my = handleMouse()
+            updateMenuVisuals(mx,my,gc)
+        end
+
+        task.wait(RATE)
+    end
+end)
